@@ -208,18 +208,9 @@ def _pack_gptq_int32_rows(codes_kn: torch.Tensor) -> torch.Tensor:
     k, n = codes_kn.shape
     c = codes_kn.view(k // 8, 8, n).to(torch.int32)
     shifts = (torch.arange(8, device=c.device) * 4).view(1, 8, 1)
-    return (c << shifts).sum(dim=1).contiguous()
+    return (c << shifts).sum(dim=1, dtype=torch.int32).contiguous()
 
 
-def _pack_gptq_int32_cols(codes: torch.Tensor) -> torch.Tensor:
-    """[rows, N] uint4 codes -> GPTQ qzeros [rows, N // 8] int32.
-
-    Nibble j of int32 (r, i) holds the code at (r, n = 8 * i + j).
-    """
-    r, n = codes.shape
-    c = codes.view(r, n // 8, 8).to(torch.int32)
-    shifts = (torch.arange(8, device=c.device) * 4).view(1, 1, 8)
-    return (c << shifts).sum(dim=2).contiguous()
 
 
 class FractionalQ4Config(QuantizationConfig):
@@ -440,6 +431,43 @@ class FractionalQ4MarlinLinearMethod(LinearMethodBase):
         layer.register_parameter("weight_scale", weight_scale)
         layer.register_parameter("weight_offset", weight_offset)
 
+        # Marlin kernel-facing params, registered up-front so that
+        # replace_parameter keeps their dim-tag classes at process time
+        # (same pattern as auto_gptq / auto_awq create_weights).
+        layer.register_parameter(
+            "qweight",
+            PackedvLLMParameter(
+                data=torch.empty(k_part // 8, n_part, dtype=torch.int32),
+                weight_loader=default_weight_loader,
+                input_dim=0,
+                output_dim=1,
+                packed_dim=0,
+                packed_factor=8,
+            ),
+        )
+        layer.register_parameter(
+            "scales",
+            GroupQuantScaleParameter(
+                data=torch.empty(k_part // _MARLIN_GROUP_SIZE, n_part,
+                                 dtype=params_dtype),
+                weight_loader=default_weight_loader,
+                input_dim=0,
+                output_dim=1,
+            ),
+        )
+        layer.register_parameter(
+            "qzeros",
+            PackedvLLMParameter(
+                data=torch.empty(n_part // 8, k_part // _MARLIN_GROUP_SIZE,
+                                 dtype=torch.int32),
+                weight_loader=default_weight_loader,
+                output_dim=0,
+                input_dim=1,
+                packed_dim=0,
+                packed_factor=8,
+            ),
+        )
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         device = layer.weight_packed.device
         n = layer.frac_q4_out_n
@@ -462,10 +490,22 @@ class FractionalQ4MarlinLinearMethod(LinearMethodBase):
             layer.frac_q4_params_dtype
         )
 
-        # 4. GPTQ-layout tensors for the Marlin MP kernel.
+        # 4. Kernel-facing tensors. MarlinLinearKernel's zero_points path
+        #    expects the CompressedTensors layout (see
+        #    auto_awq._convert_awq_to_standard_format): qweight GPTQ-style
+        #    [K//8, N]; qzeros [N//8, K//128] packed along the OUTPUT dim
+        #    with standard nibble order.
         qweight = _pack_gptq_int32_rows(codes_g.flatten(1).t().contiguous())
-        scales = scale.t().contiguous()
-        qzeros = _pack_gptq_int32_cols(z.to(torch.uint8).t().contiguous())
+        # scales 必须与占位参数同 dtype（act_type，如 bf16）：replace_parameter
+        # 遇 dtype 不匹配会按原存储位重解释（fp16 的 1.0 会被读成 bf16 的 1/128）
+        scales = scale.t().contiguous().to(layer.frac_q4_params_dtype)
+        z_u8 = z.to(torch.uint8)                                    # [N, K//128]
+        shifts = (torch.arange(8, device=z_u8.device) * 4).view(1, 8, 1)
+        qzeros = (
+            (z_u8.view(n // 8, 8, -1).to(torch.int32) << shifts)
+            .sum(dim=1, dtype=torch.int32)
+            .contiguous()
+        )                                                           # [N//8, K//128]
 
         replace_parameter(
             layer,
@@ -495,9 +535,9 @@ class FractionalQ4MarlinLinearMethod(LinearMethodBase):
             PackedvLLMParameter(
                 data=qzeros,
                 weight_loader=default_weight_loader,
-                input_dim=0,
-                output_dim=1,
-                packed_dim=1,
+                output_dim=0,
+                input_dim=1,
+                packed_dim=0,
                 packed_factor=8,
             ),
         )
@@ -544,7 +584,9 @@ class FractionalQ4MarlinLinearMethod(LinearMethodBase):
 
         # Fractional residual: per-group sum of x @ per-(row, group) scalar.
         group_sum = (
-            x_2d.reshape(m, -1, _MARLIN_GROUP_SIZE).sum(dim=-1).to(x.dtype)
+            x_2d.reshape(m, -1, _MARLIN_GROUP_SIZE)
+            .sum(dim=-1, dtype=torch.float32)
+            .to(x.dtype)
         )
         out = out + group_sum @ layer.frac_q4_resid
 
