@@ -200,15 +200,20 @@ def _unpack_u4_nk(weight_packed: torch.Tensor) -> torch.Tensor:
     return torch.stack((q_even, q_odd), dim=-1).reshape(n, half_k * 2)
 
 
-def _pack_gptq_int32_rows(codes_kn: torch.Tensor) -> torch.Tensor:
+def _pack_gptq_int32_rows(codes_kn: torch.Tensor, chunk: int = 16384) -> torch.Tensor:
     """[K, N] uint4 codes -> GPTQ qweight [K // 8, N] int32.
 
     Nibble j of int32 (i, n) holds the code at (k = 8 * i + j, n).
+    Chunked along N: the intermediate [K//8, 8, chunk] int32 tile stays small
+    (lm_head is 202k x 6.6k -> a full tile would be ~10.7 GB).
     """
     k, n = codes_kn.shape
-    c = codes_kn.view(k // 8, 8, n).to(torch.int32)
-    shifts = (torch.arange(8, device=c.device) * 4).view(1, 8, 1)
-    return (c << shifts).sum(dim=1, dtype=torch.int32).contiguous()
+    out = torch.empty(k // 8, n, dtype=torch.int32, device=codes_kn.device)
+    shifts = (torch.arange(8, device=codes_kn.device) * 4).view(1, 8, 1)
+    for n0 in range(0, n, chunk):
+        c = codes_kn[:, n0:n0 + chunk].view(k // 8, 8, -1).to(torch.int32)
+        out[:, n0:n0 + chunk] = (c << shifts).sum(dim=1, dtype=torch.int32)
+    return out
 
 
 
@@ -566,6 +571,11 @@ class FractionalQ4MarlinLinearMethod(LinearMethodBase):
         )
         kernel.process_weights_after_loading(layer)
         layer.frac_q4_kernel = kernel
+        # 释放临时码本（lm_head 上这是 GB 级）
+        del codes, codes_g
+        import gc
+        gc.collect()
+        torch.cuda.empty_cache()
 
     def apply(
         self,

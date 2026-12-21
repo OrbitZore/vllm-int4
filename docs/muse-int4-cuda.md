@@ -45,11 +45,16 @@ process_weights 流程：unpack uint4 → g128 复制 → GPTQ int32 布局
 
 - [x] py_compile
 - [x] 数学精确性（`tests/frac_q4_math_test.py`，fp32 全等 + GPTQ 打包 round-trip + nibble 顺序）
-- [ ] GPU 冒烟：单层 MarlinLinearKernel process/apply vs dequant 参考值（sm_86）
-- [ ] 端到端：下载官方 INT4 → `vllm serve`（PP=2, 2×3080 20G）→ 生成 sanity
-- [ ] 精度对比：与官方 BF16 的 KL / top-token 一致率（对齐官方 README 方法论）
-- [ ] 性能基线：C1 / C16 并发 tps（预期与 NVFP4-as-W4A16 同级，权重读量相同）
-- [ ] DFlash2 drafter：PP 与 spec 互斥（vLLM 限制），TP=2 才可开；后续验证
+- [x] GPU 冒烟（sm_86 单层）：linear rel ~5e-3（单发+批量）、embedding ~2e-3 —— `~/app/vllm/bin/gpu_smoke_frac_q4.py`
+- [x] 端到端：官方 INT4 + PP=2 2×3080 20G + `vllm serve` 启动成功，文本/vision/reasoning 全通
+  - 路由：131 Marlin（52 层 linears + lm_head）+ vision 50 QKV / 100 int4_affine / 50 int8_sym
+  - KV 池 583,190 tokens（32K ctx 并发上限 17.8x）
+  - vision 纯红 PNG -> "红色"（PTQ int4/int8 vision 路径可用）
+- [x] 性能基线（2026-12-22，util 0.92 seqs 16，MAXLEN 32768，KV bf16）：
+  - C1 38.4 tok/s；C8 聚合 249.5 tok/s（per-req ~34.8，近线性）
+  - 对照：qwen4-35b-a3b (MoE A3B) C1 110-125 tok/s；30B dense + PP=2 + W4A16 属预期区间
+  - 优化空间：#75819 SM86 SWA Triton（未合）、DFlash2（PP 互斥）、W4A8 INT8 激活（phase 2）
+- [ ] 精度对比：与官方 BF16 的 KL / top-token 一致率（方法论对齐官方 README；待跑）
 
 ## 已知限制 / Phase 2
 
