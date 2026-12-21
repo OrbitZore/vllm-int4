@@ -53,7 +53,17 @@ process_weights 流程：unpack uint4 → g128 复制 → GPTQ int32 布局
 - [x] 性能基线（2026-12-22，util 0.92 seqs 16，MAXLEN 32768，KV bf16）：
   - C1 38.4 tok/s；C8 聚合 249.5 tok/s（per-req ~34.8，近线性）
   - 对照：qwen4-35b-a3b (MoE A3B) C1 110-125 tok/s；30B dense + PP=2 + W4A16 属预期区间
-  - 优化空间：#75819 SM86 SWA Triton（未合）、DFlash2（PP 互斥）、W4A8 INT8 激活（phase 2）
+  - 优化空间：#75819 SM86 SWA Triton（未合）、W4A8 INT8 激活（phase 2）
+- [x] DFlash2 drafter（官方 INT4-assistant，fractional_q4 打包，conv/selector BF16）：
+  - vLLM spec-decode 与 PP 硬性互斥（drafter tap 主模型第 1/13/25/37/49 层）→ TP=2 才能开
+  - TP2 加载修复：drafter 的 attention_conv/mlp_conv/candidate_selector 返回 UnquantizedLinearMethod
+    （checkpoint 里是 BF16 原名权重，36 个量化矩阵走 fractional_q4 Marlin）
+  - TP=2 packed 参数改造：weight_packed/scale/offset 用 PackedvLLMParameter 声明
+    packing（2/256/256），行并行层 K 切分正确
+  - 实测：PP2 C1 38.4 → TP2+draft(n=15) 60.7 → **TP2+draft(n=8) 66.1 tok/s**（+72%）
+  - 并发聚合：PP2 249.5 > TP2+draft 178.6（drafter 是单用户优化，官方同结论）
+  - TP2+draft 下 vision 正常（纯红 PNG -> 红色）
+  - 档位：单用户交互 = PARALLEL=tp2 DRAFT=1 N_SPEC=8；批量并发 = PARALLEL=pp2 DRAFT=0
 - [ ] 精度对比：与官方 BF16 的 KL / top-token 一致率（方法论对齐官方 README；待跑）
 
 ## 已知限制 / Phase 2

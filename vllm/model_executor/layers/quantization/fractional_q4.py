@@ -36,6 +36,7 @@ from vllm.model_executor.layers.linear import (
     LinearBase,
     LinearMethodBase,
     QKVParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.quantization import QuantizationMethods
 from vllm.model_executor.layers.quantization.base_config import (
@@ -259,6 +260,14 @@ class FractionalQ4Config(QuantizationConfig):
         layer: torch.nn.Module,
         prefix: str,
     ) -> QuantizeMethodBase | None:
+        # DFlash2 drafter 的 conv / candidate selector 在官方 checkpoint 里
+        # 是 BF16 原名权重（packed_quant_config.json: unquantized_tensors）。
+        # LinearBase 不接受 None，这里显式给非量化方法。
+        if any(
+            s in prefix
+            for s in ("attention_conv.", "mlp_conv.", "candidate_selector.")
+        ):
+            return UnquantizedLinearMethod()
         if current_platform.is_cuda():
             if isinstance(layer, (ParallelLMHead, VocabParallelEmbedding)):
                 # lm_head is a linear -> Marlin; plain embeddings gather-dequant.
@@ -408,29 +417,28 @@ class FractionalQ4MarlinLinearMethod(LinearMethodBase):
         layer.frac_q4_num_groups = num_groups
         layer.frac_q4_params_dtype = params_dtype
 
-        weight_packed = Parameter(
-            torch.empty((n_part, k_part // 2), dtype=torch.uint8),
-            requires_grad=False,
+        # Packed storage semantics so the TP weight loaders shard the input
+        # (K) dim correctly: packed codes are 2 per byte, scales/zeros cover
+        # 256 k-values each. Same mechanism as AWQ/GPTQ packed params.
+        def _packed_param(shape, dtype, packed_factor):
+            loader = extra_weight_attrs.get("weight_loader", default_weight_loader)
+            return PackedvLLMParameter(
+                data=torch.empty(shape, dtype=dtype),
+                weight_loader=loader,
+                input_dim=1,
+                output_dim=0,
+                packed_dim=1,
+                packed_factor=packed_factor,
+            )
+
+        weight_packed = _packed_param(
+            (n_part, k_part // 2), torch.uint8, 2
         )
-        weight_scale = Parameter(
-            torch.empty((n_part, num_groups), dtype=torch.float16),
-            requires_grad=False,
+        weight_scale = _packed_param(
+            (n_part, num_groups), torch.float16, 256
         )
-        weight_offset = Parameter(
-            torch.empty((n_part, num_groups), dtype=torch.float16),
-            requires_grad=False,
-        )
-        set_weight_attrs(
-            weight_packed,
-            {"input_dim": 1, "output_dim": 0, **extra_weight_attrs},
-        )
-        set_weight_attrs(
-            weight_scale,
-            {"input_dim": 1, "output_dim": 0, **extra_weight_attrs},
-        )
-        set_weight_attrs(
-            weight_offset,
-            {"input_dim": 1, "output_dim": 0, **extra_weight_attrs},
+        weight_offset = _packed_param(
+            (n_part, num_groups), torch.float16, 256
         )
         layer.register_parameter("weight_packed", weight_packed)
         layer.register_parameter("weight_scale", weight_scale)
