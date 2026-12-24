@@ -222,6 +222,10 @@ class HiSparseCoordinator:
             return
         state = self._get_request_state(request_id)
         state.host_synced_pages.update(range(num_host_pages))
+        # Device prefix hits attach device pages that hold a reference but
+        # never pass through the revive path, so mark them pinned-host-synced
+        # here; otherwise they are invisible to release and admission funding.
+        state.pinned_host_synced_pages.update(range(num_host_pages))
         state.num_host_synced_prefix_pages = max(
             num_host_pages, state.num_host_synced_prefix_pages
         )
