@@ -44,6 +44,7 @@ def is_qwen_gdn(model: Any) -> bool:
         "Qwen3_5ForConditionalGeneration",
         "Qwen3_5MoeForConditionalGeneration",
         "Qwen3NextForCausalLM",
+        "Qwen4MoeForConditionalGeneration",
     )
 
 
